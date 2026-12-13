@@ -7,6 +7,9 @@ object. It never touches the network, so the capture loop stays simple.
 
 import time
 import uuid
+import json
+import sqlite3
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -59,11 +62,35 @@ class DriverDetector:
         self._eye_closure_episode_id = None
         self._mouth_open_since = None
         self._look_away_since = None
-        self._calibration_start = None
         self._calibration_samples = []
         self._neutral_yaw = None
         self._neutral_pitch = None
         self._calibrated = False
+
+        # Permanent open-eye reference.
+        self._eye_calibration_samples = []
+        self.CALIBRATION_DB = (
+            Path(__file__).resolve().parents[1]
+            / "data"
+            / "autonomous.db"
+        )
+        self._eye_calibrated = False
+        self._left_eye_baseline = None
+        self._right_eye_baseline = None
+        self._left_eye_threshold = None
+        self._right_eye_threshold = None
+        self.EYE_REFERENCE_FILE = (
+            Path(__file__).resolve().parents[1]
+            / "data"
+            / "eye_reference.json"
+        )
+
+        # Permanent straight-facing reference stored on the Raspberry Pi.
+        self.HEAD_REFERENCE_FILE = (
+            Path(__file__).resolve().parents[1]
+            / "data"
+            / "head_reference.json"
+        )
         self._last_drowsy_emit = 0.0
         self._last_yawn_emit = 0.0
         self._last_distraction_emit = 0.0
@@ -76,6 +103,158 @@ class DriverDetector:
         self._phone_confidence = None
         self._phone_box = None
 
+    def _read_calibration_row(self):
+        """Read the permanent calibration row from SQLite."""
+        with sqlite3.connect(self.CALIBRATION_DB) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                "SELECT * FROM calibration_references WHERE id = 1"
+            ).fetchone()
+            return dict(row) if row else None
+
+    def _write_calibration_values(self, **values):
+        """Update calibration values without overwriting the other reference."""
+        self.CALIBRATION_DB.parent.mkdir(parents=True, exist_ok=True)
+
+        with sqlite3.connect(self.CALIBRATION_DB) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute(
+                "SELECT * FROM calibration_references WHERE id = 1"
+            ).fetchone()
+
+            data = dict(row) if row else {
+                "id": 1,
+                "neutral_yaw": None,
+                "neutral_pitch": None,
+                "left_eye_baseline": None,
+                "right_eye_baseline": None,
+                "topology": None,
+                "updated_at": None,
+            }
+
+            data.update(values)
+            data["id"] = 1
+            data["updated_at"] = datetime.now(timezone.utc).isoformat()
+
+            db.execute("""
+                INSERT OR REPLACE INTO calibration_references
+                (id, neutral_yaw, neutral_pitch,
+                 left_eye_baseline, right_eye_baseline,
+                 topology, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                data["id"],
+                data["neutral_yaw"],
+                data["neutral_pitch"],
+                data["left_eye_baseline"],
+                data["right_eye_baseline"],
+                data["topology"],
+                data["updated_at"],
+            ))
+
+    def _load_head_reference(self):
+        """Load permanent head reference from SQLite or legacy JSON."""
+        try:
+            data = self._read_calibration_row()
+
+            if not data or data.get("neutral_yaw") is None:
+                if self.HEAD_REFERENCE_FILE.exists():
+                    data = json.loads(self.HEAD_REFERENCE_FILE.read_text())
+                    self._write_calibration_values(
+                        neutral_yaw=float(data["neutral_yaw"]),
+                        neutral_pitch=float(data["neutral_pitch"]),
+                        topology=data.get("topology"),
+                    )
+                else:
+                    print("[INFO] No saved head reference. Calibration required.")
+                    return
+
+            if data.get("topology") != self._landmark_topology:
+                print("[WARN] Head reference topology differs. Recalibration required.")
+                return
+
+            yaw = float(data["neutral_yaw"])
+            pitch = float(data["neutral_pitch"])
+
+            if not np.isfinite(yaw) or not np.isfinite(pitch):
+                raise ValueError("Invalid head reference")
+
+            self._neutral_yaw = yaw
+            self._neutral_pitch = pitch
+            self._calibrated = True
+
+            print(
+                f"[INFO] SQLite head reference loaded: "
+                f"yaw={yaw:.2f}, pitch={pitch:.2f}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[WARN] Could not load head reference: {exc}")
+
+    def _save_head_reference(self):
+        """Save straight-facing reference in SQLite."""
+        self._write_calibration_values(
+            neutral_yaw=float(self._neutral_yaw),
+            neutral_pitch=float(self._neutral_pitch),
+            topology=self._landmark_topology,
+        )
+        print("[INFO] Permanent head reference saved in SQLite.", flush=True)
+
+    def _load_eye_reference(self):
+        """Load permanent open-eye reference from SQLite or legacy JSON."""
+        try:
+            data = self._read_calibration_row()
+
+            if not data or data.get("left_eye_baseline") is None:
+                if self.EYE_REFERENCE_FILE.exists():
+                    legacy = json.loads(self.EYE_REFERENCE_FILE.read_text())
+                    self._write_calibration_values(
+                        left_eye_baseline=float(legacy["left_eye_baseline"]),
+                        right_eye_baseline=float(legacy["right_eye_baseline"]),
+                        topology=legacy.get("topology"),
+                    )
+                    data = self._read_calibration_row()
+                else:
+                    print("[INFO] No saved eye reference. Calibration required.")
+                    return
+
+            if data.get("topology") != self._landmark_topology:
+                print("[WARN] Eye reference topology differs. Recalibration required.")
+                return
+
+            left = float(data["left_eye_baseline"])
+            right = float(data["right_eye_baseline"])
+
+            if not (
+                np.isfinite(left) and np.isfinite(right)
+                and 0.12 <= left <= 0.60
+                and 0.12 <= right <= 0.60
+            ):
+                raise ValueError("Invalid eye reference values")
+
+            self._left_eye_baseline = left
+            self._right_eye_baseline = right
+            self._left_eye_threshold = max(0.10, left * 0.70)
+            self._right_eye_threshold = max(0.10, right * 0.70)
+            self._eye_calibrated = True
+
+            print(
+                f"[INFO] SQLite eye reference loaded: "
+                f"left={left:.4f}, right={right:.4f}",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[WARN] Could not load eye reference: {exc}")
+
+    def _save_eye_reference(self):
+        """Save personalized open-eye reference in SQLite."""
+        self._write_calibration_values(
+            left_eye_baseline=float(self._left_eye_baseline),
+            right_eye_baseline=float(self._right_eye_baseline),
+            topology=self._landmark_topology,
+        )
+        print("[INFO] Permanent eye reference saved in SQLite.", flush=True)
+
     # -- lifecycle ------------------------------------------------------
     def load(self):
         """Create the models. Returns True when the face model is usable."""
@@ -87,6 +266,10 @@ class DriverDetector:
             raise
         self._face_model = face_model
         self._landmark_topology = self._face_model.topology
+
+        self._load_head_reference()
+        self._load_eye_reference()
+
         print(
             "[INFO] Face detector active: " + self._face_model.name,
             flush=True,
@@ -223,6 +406,10 @@ class DriverDetector:
             )
         ):
             timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            yawn_detected = (
+                result.mouth_status.startswith("OPEN")
+                and result.mouth_open_duration >= config.YAWN_SECONDS
+            )
             detection_status = self._detection_status(result)
             payload = {
                 "type": "eye_signal" if result.ear is not None else "monitoring_update",
@@ -238,6 +425,9 @@ class DriverDetector:
                 "eye_closure_duration": round(result.eye_closure_duration, 3),
                 "eye_closure_episode_id": result.eye_closure_episode_id,
                 "drowsiness_detected": result.drowsiness_detected,
+                "yawn_detected": yawn_detected,
+                "mouth_status": result.mouth_status,
+                "mouth_open_duration": round(result.mouth_open_duration, 3),
                 "distraction_detected": result.distraction_detected,
                 "head_pose": result.head_pose,
                 "head_status": result.head_status,
@@ -256,9 +446,14 @@ class DriverDetector:
 
     @staticmethod
     def _detection_status(result):
-        if result.drowsiness_detected and result.distraction_detected:
+        yawn_detected = (
+            result.mouth_status.startswith("OPEN")
+            and result.mouth_open_duration >= config.YAWN_SECONDS
+        )
+        drowsy = result.drowsiness_detected or yawn_detected
+        if drowsy and result.distraction_detected:
             return "drowsiness_and_distraction"
-        if result.drowsiness_detected:
+        if drowsy:
             return "drowsiness"
         if result.distraction_detected:
             return "distraction"
@@ -279,7 +474,30 @@ class DriverDetector:
     # -- face analysis --------------------------------------------------
     def _analyse_face(self, points, width, height, result):
         now = time.perf_counter()
-        if result.eye_landmarks_available:
+
+        # Estimate head pose before trusting eye measurements.
+        pose_indices = geometry.head_pose_landmark_indices(self._landmark_topology)
+        head_turned = False
+
+        if len(points) > max(pose_indices):
+            yaw, pitch = geometry.head_pose(
+                points, width, height, self._landmark_topology
+            )
+            if yaw is not None and self._calibrated:
+                head_turned = (
+                    abs(yaw - self._neutral_yaw) > config.YAW_THRESHOLD
+                    or abs(pitch - self._neutral_pitch) > config.PITCH_THRESHOLD
+                )
+
+        if head_turned:
+            result.ear = None
+            result.eye_status = "HEAD TURN - EYES NOT RELIABLE"
+            result.eye_closure_duration = 0.0
+            result.drowsiness_detected = False
+            self._eyes_closed_since = None
+            self._eye_closure_episode_id = None
+            self._reset_drowsy_episode()
+        elif result.eye_landmarks_available:
             self._analyse_eyes(points, now, result)
         else:
             result.ear = None
@@ -298,26 +516,76 @@ class DriverDetector:
         left_ratio, right_ratio = geometry.eye_ratios(
             points, self._landmark_topology
         )
-        result.left_ear = round(float(left_ratio), 4) if np.isfinite(left_ratio) else None
-        result.right_ear = round(float(right_ratio), 4) if np.isfinite(right_ratio) else None
-        ratio = (left_ratio + right_ratio) / 2.0
-        if not np.isfinite(ratio):
-            ratio = None
-        if ratio is None:
+
+        if not (
+            np.isfinite(left_ratio)
+            and np.isfinite(right_ratio)
+        ):
+            result.left_ear = None
+            result.right_ear = None
             result.ear = None
             result.eye_landmarks_available = False
             result.eye_status = "NOT TRACKED"
             result.eye_closure_duration = 0.0
             result.drowsiness_detected = False
             self._eyes_closed_since = None
+            self._eye_closure_episode_id = None
             self._reset_drowsy_episode()
             return
-        result.ear = round(float(ratio), 4)
-        if ratio >= config.EYE_THRESHOLD:
+
+        left_ratio = float(left_ratio)
+        right_ratio = float(right_ratio)
+
+        result.left_ear = round(left_ratio, 4)
+        result.right_ear = round(right_ratio, 4)
+        result.ear = round((left_ratio + right_ratio) / 2.0, 4)
+
+        # First-time calibration: keep both eyes naturally open.
+        if not self._eye_calibrated:
+            if 0.12 <= left_ratio <= 0.60 and 0.12 <= right_ratio <= 0.60:
+                self._eye_calibration_samples.append(
+                    (left_ratio, right_ratio)
+                )
+
+            count = len(self._eye_calibration_samples)
+
+            if count < 40:
+                self._eyes_closed_since = None
+                self._eye_closure_episode_id = None
+                self._reset_drowsy_episode()
+                result.eye_status = f"CALIBRATING {count}/40 - KEEP EYES OPEN"
+                result.eye_closure_duration = 0.0
+                result.drowsiness_detected = False
+                return
+
+            self._left_eye_baseline = float(np.median(
+                [sample[0] for sample in self._eye_calibration_samples]
+            ))
+            self._right_eye_baseline = float(np.median(
+                [sample[1] for sample in self._eye_calibration_samples]
+            ))
+
+            self._left_eye_threshold = max(
+                0.10, self._left_eye_baseline * 0.70
+            )
+            self._right_eye_threshold = max(
+                0.10, self._right_eye_baseline * 0.70
+            )
+
+            self._eye_calibrated = True
+            self._save_eye_reference()
+
+        # Both eyes must fall below their personalized thresholds.
+        eyes_closed = (
+            left_ratio < self._left_eye_threshold
+            and right_ratio < self._right_eye_threshold
+        )
+
+        if not eyes_closed:
             self._eyes_closed_since = None
             self._eye_closure_episode_id = None
             self._reset_drowsy_episode()
-            result.eye_status = f"OPEN {ratio:.2f}"
+            result.eye_status = f"OPEN {result.ear:.2f}"
             result.eye_closure_duration = 0.0
             result.drowsiness_detected = False
             return
@@ -325,10 +593,13 @@ class DriverDetector:
         if self._eyes_closed_since is None:
             self._eyes_closed_since = now
             self._eye_closure_episode_id = str(uuid.uuid4())
+
         closed_for = now - self._eyes_closed_since
         result.eye_closure_duration = closed_for
         result.eye_closure_episode_id = self._eye_closure_episode_id
-        result.drowsiness_detected = closed_for >= config.EYE_CLOSED_SECONDS
+        result.drowsiness_detected = (
+            closed_for >= config.EYE_CLOSED_SECONDS
+        )
         result.eye_status = f"CLOSED {closed_for:.1f}s"
 
         if closed_for >= config.EYE_CLOSED_SECONDS:
@@ -373,11 +644,25 @@ class DriverDetector:
             return
         result.head_pose = {"yaw": round(yaw, 2), "pitch": round(pitch, 2)}
 
-        # No startup learning delay: use the first valid head pose as neutral.
+        # First-time calibration: collect 40 valid samples while the driver
+        # deliberately looks straight at the camera. The result is saved permanently.
         if not self._calibrated:
-            self._neutral_yaw = float(yaw)
-            self._neutral_pitch = float(pitch)
+            self._calibration_samples.append((float(yaw), float(pitch)))
+
+            if len(self._calibration_samples) < 40:
+                result.distraction_detected = False
+                result.head_status = (
+                    f"CALIBRATING {len(self._calibration_samples)}/40"
+                )
+                return
+
+            yaw_values = [sample[0] for sample in self._calibration_samples]
+            pitch_values = [sample[1] for sample in self._calibration_samples]
+
+            self._neutral_yaw = float(np.median(yaw_values))
+            self._neutral_pitch = float(np.median(pitch_values))
             self._calibrated = True
+            self._save_head_reference()
 
         delta_yaw = yaw - self._neutral_yaw
         delta_pitch = pitch - self._neutral_pitch

@@ -150,13 +150,22 @@ def broadcast(event, source="internal"):
                 closure_duration = 0.0
             if not math.isfinite(closure_duration):
                 closure_duration = 0.0
-            drowsiness_detected = bool(
+            eye_drowsiness_detected = bool(
                 payload.get("drowsiness_detected")
                 and payload.get("face_detected")
                 and payload.get("eye_landmarks_available")
                 and valid_ear
                 and closure_duration >= config.EYE_CLOSED_SECONDS
             )
+            yawn_detected = bool(
+                payload.get("yawn_detected")
+                or (
+                    str(payload.get("mouth_status") or "").startswith("OPEN")
+                    and float(payload.get("mouth_open_duration") or 0.0)
+                    >= config.YAWN_SECONDS
+                )
+            )
+            drowsiness_detected = eye_drowsiness_detected or yawn_detected
             distraction_detected = bool(payload.get("distraction_detected"))
             phone_detected = bool(payload.get("phone_detected"))
             if phone_detected and not _monitoring_state["phone_detected"]:
@@ -172,14 +181,12 @@ def broadcast(event, source="internal"):
                     "phone_box": payload.get("phone_box"),
                 }
             was_drowsy = _monitoring_state["drowsiness_detected"]
+            was_eye_drowsy = _monitoring_state.get("eye_drowsiness_detected", False)
             episode_id = payload.get("eye_closure_episode_id")
-            if drowsiness_detected:
-                episode_id = str(
-                    episode_id
-                    or _monitoring_state["eye_closure_episode_id"]
-                    or uuid.uuid4()
-                )
-                if not was_drowsy:
+
+            if eye_drowsiness_detected:
+                episode_id = str(episode_id or uuid.uuid4())
+                if not was_eye_drowsy:
                     try:
                         event_time = datetime.fromisoformat(
                             payload["timestamp"].replace("Z", "+00:00")
@@ -207,14 +214,22 @@ def broadcast(event, source="internal"):
                             "timestamp": record["timestamp"],
                             "details": record["event_description"],
                         }
-                drowsiness_count = _event_store.count_drowsiness_events()
             else:
                 episode_id = None
-                drowsiness_count = _event_store.count_drowsiness_events()
+
+            drowsiness_count = _event_store.count_drowsiness_events()
             if distraction_detected and not _monitoring_state["distraction_detected"]:
                 _monitoring_state["distraction_count"] += 1
             _monitoring_state["drowsiness_count"] = drowsiness_count
             payload["drowsiness_detected"] = drowsiness_detected
+            payload["yawn_detected"] = yawn_detected
+            payload["detection_status"] = (
+                "drowsiness" if drowsiness_detected
+                else "distraction" if distraction_detected
+                else "phone_detected" if phone_detected
+                else "monitoring" if payload.get("face_detected")
+                else "face_missing"
+            )
             payload["drowsiness_count"] = drowsiness_count
             payload["distraction_count"] = _monitoring_state["distraction_count"]
             payload["eye_closure_episode_id"] = episode_id
@@ -231,6 +246,10 @@ def broadcast(event, source="internal"):
                 "eye_signal": payload.get("eye_signal"),
                 "eye_closure_duration": closure_duration,
                 "drowsiness_detected": drowsiness_detected,
+                "eye_drowsiness_detected": eye_drowsiness_detected,
+                "yawn_detected": yawn_detected,
+                "mouth_status": payload.get("mouth_status"),
+                "mouth_open_duration": payload.get("mouth_open_duration"),
                 "eye_closure_episode_id": episode_id,
                 "distraction_detected": distraction_detected,
                 "phone_detected": phone_detected,

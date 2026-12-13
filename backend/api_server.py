@@ -163,10 +163,10 @@ def _mjpeg_frame_generator():
 
         if ok:
             yield (
-                b"--frame\\r\\n"
-                b"Content-Type: image/jpeg\\r\\n\\r\\n"
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n"
                 + encoded.tobytes()
-                + b"\\r\\n"
+                + b"\r\n"
             )
 
         time.sleep(0.1)

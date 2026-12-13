@@ -115,7 +115,8 @@ class AnalysisWorker(threading.Thread):
                     instant=1/delta; self._fps=instant if not self._fps else self._fps*.85+instant*.15; _set_state(fps=round(self._fps,1))
                 # Update physical warnings from the live AI result.
                 yawn_detected = (
-                    result.mouth_open_duration >= config.YAWN_SECONDS
+                    result.mouth_status.startswith("OPEN")
+                    and result.mouth_open_duration >= config.YAWN_SECONDS
                 )
                 hardware.update_alert(
                     drowsiness=result.drowsiness_detected or yawn_detected,

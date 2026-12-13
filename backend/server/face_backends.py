@@ -137,28 +137,93 @@ class OpenCVKazemiBackend:
 
     def detect(self, frame, timestamp_ms=None):
         height, width = frame.shape[:2]
-        self._detector.setInputSize((width, height))
-        _, faces = self._detector.detect(frame)
+        working_frame = frame
+        scale = 1.0
+
+        def find_faces(image):
+            h, w = image.shape[:2]
+            self._detector.setInputSize((w, h))
+            _, detected = self._detector.detect(image)
+            return detected
+
+        faces = find_faces(frame)
+
+        # Upscale when the face is small or the original image has no detection.
+        should_enlarge = faces is None or len(faces) == 0
+
+        if not should_enlarge:
+            initial_face = max(
+                faces,
+                key=lambda row: float(row[2] * row[3] * row[-1]),
+            )
+            should_enlarge = float(initial_face[3]) < 180
+
+        if should_enlarge:
+            enlarged = cv2.resize(
+                frame,
+                None,
+                fx=2.0,
+                fy=2.0,
+                interpolation=cv2.INTER_CUBIC,
+            )
+            enlarged_faces = find_faces(enlarged)
+
+            if enlarged_faces is not None and len(enlarged_faces) > 0:
+                working_frame = enlarged
+                scale = 2.0
+                faces = enlarged_faces
+
         if faces is None or len(faces) == 0:
             return FaceObservation(points=[])
 
-        face = max(faces, key=lambda row: float(row[2] * row[3] * row[-1]))
-        x, y, box_width, box_height = (int(round(value)) for value in face[:4])
-        face_box = _clip_box(
-            (x, y, x + box_width, y + box_height), width, height
+        face = max(
+            faces,
+            key=lambda row: float(row[2] * row[3] * row[-1]),
         )
-        x1, y1, x2, y2 = face_box
+
+        x, y, box_width, box_height = (
+            int(round(value)) for value in face[:4]
+        )
+
+        work_height, work_width = working_frame.shape[:2]
+        work_box = _clip_box(
+            (x, y, x + box_width, y + box_height),
+            work_width,
+            work_height,
+        )
+
+        x1, y1, x2, y2 = work_box
         rectangles = np.asarray(
             [[x1, y1, max(1, x2 - x1), max(1, y2 - y1)]],
             dtype=np.int32,
         )
-        fitted, landmarks = self._facemark.fit(frame, rectangles)
+
+        fitted, landmarks = self._facemark.fit(
+            working_frame, rectangles
+        )
+
         points = []
         if fitted and landmarks:
-            points = np.asarray(landmarks[0], dtype=np.float64).reshape(-1, 2).tolist()
+            points = (
+                np.asarray(landmarks[0], dtype=np.float64)
+                .reshape(-1, 2)
+                / scale
+            ).tolist()
+
+        original_box = _clip_box(
+            (
+                x1 / scale,
+                y1 / scale,
+                x2 / scale,
+                y2 / scale,
+            ),
+            width,
+            height,
+        )
+
         return FaceObservation(
             points=points,
-            face_box=face_box,
+            face_box=original_box,
             confidence=float(face[-1]),
         )
 

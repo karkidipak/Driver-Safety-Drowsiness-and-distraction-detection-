@@ -64,8 +64,8 @@ class EventStore:
     ):
         duration = float(eye_closure_duration)
         ear_value = float(ear)
-        if not math.isfinite(duration) or duration <= config.EYE_CLOSED_SECONDS:
-            raise ValueError("Drowsiness event duration must exceed the eye-closure threshold.")
+        if not math.isfinite(duration) or duration < 0:
+            raise ValueError("Drowsiness event duration must be finite and non-negative.")
         if not math.isfinite(ear_value):
             raise ValueError("Drowsiness event EAR must be finite.")
         if not isinstance(timestamp, datetime):

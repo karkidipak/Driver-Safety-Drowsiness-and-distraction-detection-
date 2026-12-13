@@ -1,0 +1,7 @@
+{
+  "left_eye_baseline": 0.2679073937349228,
+  "right_eye_baseline": 0.2779610699316563,
+  "left_eye_threshold": 0.18753517561444594,
+  "right_eye_threshold": 0.1945727489521594,
+  "topology": "face68"
+}
